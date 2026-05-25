@@ -18,7 +18,13 @@ class DoRALinear(nn.Module):
         # on linear and quantized linear
         output_dims, input_dims = linear.weight.shape
         if isinstance(linear, nn.QuantizedLinear):
-            input_dims *= 32 // linear.bits
+            if getattr(linear, "kquant_type", ""):
+                from ..kquant_layers import CODEC_GEOMETRY
+
+                _, _, bpb, wpb = CODEC_GEOMETRY[linear.kquant_type]
+                input_dims = input_dims * wpb // bpb
+            else:
+                input_dims *= 32 // linear.bits
         dora_lin = DoRALinear(
             input_dims=input_dims,
             output_dims=output_dims,
@@ -52,6 +58,7 @@ class DoRALinear(nn.Module):
                 group_size=linear.group_size,
                 bits=linear.bits,
                 mode=linear.mode,
+                kquant_type=getattr(linear, "kquant_type", ""),
             )
         return fused_linear
 
@@ -102,6 +109,7 @@ class DoRALinear(nn.Module):
                 group_size=self.linear.group_size,
                 bits=self.linear.bits,
                 mode=self.linear.mode,
+                kquant_type=getattr(self.linear, "kquant_type", ""),
             )
         return weight
 

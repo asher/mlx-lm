@@ -20,7 +20,13 @@ class LoRALinear(nn.Module):
         # on linear and quantized linear
         output_dims, input_dims = linear.weight.shape
         if isinstance(linear, nn.QuantizedLinear):
-            input_dims = input_dims * 32 // linear.bits
+            if getattr(linear, "kquant_type", ""):
+                from ..kquant_layers import CODEC_GEOMETRY
+
+                _, _, bpb, wpb = CODEC_GEOMETRY[linear.kquant_type]
+                input_dims = input_dims * wpb // bpb
+            else:
+                input_dims = input_dims * 32 // linear.bits
         lora_lin = LoRALinear(
             input_dims=input_dims,
             output_dims=output_dims,
@@ -45,6 +51,7 @@ class LoRALinear(nn.Module):
                 group_size=linear.group_size,
                 bits=linear.bits,
                 mode=linear.mode,
+                kquant_type=getattr(linear, "kquant_type", ""),
             )
         output_dims, input_dims = weight.shape
         fused_linear = nn.Linear(input_dims, output_dims, bias=bias)
@@ -60,6 +67,7 @@ class LoRALinear(nn.Module):
                 linear.group_size,
                 linear.bits,
                 mode=linear.mode,
+                kquant_type=getattr(linear, "kquant_type", ""),
             )
 
         return fused_linear
@@ -121,16 +129,19 @@ class LoRASwitchLinear(nn.Module):
         linear = self.linear
         bias = "bias" in linear
         weight = linear.weight
-        is_quantized = isinstance(linear, QuantizedSwitchLinear)
+        from ..kquant_layers import KQuantSwitchLinear
+
+        is_quantized = isinstance(linear, (QuantizedSwitchLinear, KQuantSwitchLinear))
 
         if is_quantized:
             weight = mx.dequantize(
                 weight,
                 linear.scales,
-                linear.biases,
+                getattr(linear, "biases", None),
                 group_size=linear.group_size,
                 bits=linear.bits,
                 mode=linear.mode,
+                kquant_type=getattr(linear, "kquant_type", ""),
             )
         num_experts, output_dims, input_dims = weight.shape
         fused_linear = SwitchLinear(input_dims, output_dims, num_experts, bias=bias)
@@ -143,7 +154,10 @@ class LoRASwitchLinear(nn.Module):
 
         if is_quantized and not dequantize:
             fused_linear = fused_linear.to_quantized(
-                group_size=linear.group_size, bits=linear.bits, mode=linear.mode
+                group_size=linear.group_size,
+                bits=linear.bits,
+                mode=linear.mode,
+                kquant_type=getattr(linear, "kquant_type", ""),
             )
 
         return fused_linear
@@ -204,7 +218,12 @@ class LoRAEmbedding(nn.Module):
         scale: float = 20.0,
     ):
         num_embeddings, dims = embedding.weight.shape
-        if isinstance(embedding, nn.QuantizedEmbedding):
+        if hasattr(embedding, "kquant_type") and embedding.kquant_type:
+            from ..kquant_layers import CODEC_GEOMETRY
+
+            _, _, bpb, wpb = CODEC_GEOMETRY[embedding.kquant_type]
+            dims = dims * wpb // bpb
+        elif isinstance(embedding, nn.QuantizedEmbedding):
             dims = dims * 32 // embedding.bits
         lora_embedding = LoRAEmbedding(
             num_embeddings=num_embeddings,
@@ -219,16 +238,19 @@ class LoRAEmbedding(nn.Module):
     def fuse(self, dequantize: bool = False):
         embedding = self.embedding
         weight = embedding.weight
-        is_quantized = isinstance(embedding, nn.QuantizedEmbedding)
+        from ..kquant_layers import KQuantEmbedding
+
+        is_quantized = isinstance(embedding, (nn.QuantizedEmbedding, KQuantEmbedding))
 
         if is_quantized:
             weight = mx.dequantize(
                 weight,
                 embedding.scales,
-                embedding.biases,
+                getattr(embedding, "biases", None),
                 group_size=embedding.group_size,
                 bits=embedding.bits,
                 mode=embedding.mode,
+                kquant_type=getattr(embedding, "kquant_type", ""),
             )
         num_embeddings, dims = weight.shape
         fused_embedding = nn.Embedding(num_embeddings, dims)
@@ -243,6 +265,7 @@ class LoRAEmbedding(nn.Module):
                 group_size=embedding.group_size,
                 bits=embedding.bits,
                 mode=embedding.mode,
+                kquant_type=getattr(embedding, "kquant_type", ""),
             )
 
         return fused_embedding

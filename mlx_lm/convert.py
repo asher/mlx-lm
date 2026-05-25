@@ -79,6 +79,10 @@ def mixed_quant_predicate_builder(
 
 QUANT_RECIPES = ["mixed_2_6", "mixed_3_4", "mixed_3_6", "mixed_4_6"]
 
+from .kquant_layers import KQUANT_PRESETS
+
+ALL_RECIPES = QUANT_RECIPES + sorted(KQUANT_PRESETS.keys())
+
 MODEL_CONVERSION_DTYPES = ["float16", "bfloat16", "float32"]
 
 
@@ -97,6 +101,8 @@ def convert(
         Union[Callable[[str, nn.Module, dict], Union[bool, dict]], str]
     ] = None,
     trust_remote_code: bool = False,
+    kquant_type: str = "",
+    imatrix: Optional[str] = None,
 ):
     # Check the save path is empty
     if isinstance(mlx_path, str):
@@ -118,13 +124,21 @@ def convert(
     )
 
     if isinstance(quant_predicate, str):
-        if q_mode != "affine":
-            raise ValueError(f"Quant predicates only support 'affine' quantization.")
-        quant_predicate = mixed_quant_predicate_builder(
-            quant_predicate,
-            model,
-            q_group_size,
-        )
+        if quant_predicate in KQUANT_PRESETS:
+            from .kquant_layers import kquant_predicate_builder
+
+            quant_predicate = kquant_predicate_builder(quant_predicate, model)
+            q_mode = "kquant"
+        elif quant_predicate in QUANT_RECIPES:
+            if q_mode != "affine":
+                raise ValueError("Affine quant predicates only support 'affine' mode.")
+            quant_predicate = mixed_quant_predicate_builder(
+                quant_predicate,
+                model,
+                q_group_size,
+            )
+        else:
+            raise ValueError(f"Unknown recipe: {quant_predicate}")
 
     if dtype is None:
         dtype = config.get("torch_dtype", None)
@@ -154,7 +168,9 @@ def convert(
             q_group_size,
             q_bits,
             mode=q_mode,
+            kquant_type=kquant_type,
             quant_predicate=quant_predicate,
+            imatrix_path=imatrix,
         )
 
     if dequantize:
@@ -215,12 +231,12 @@ def configure_parser() -> argparse.ArgumentParser:
         help="The quantization mode.",
         type=str,
         default="affine",
-        choices=["affine", "mxfp4", "nvfp4", "mxfp8"],
+        choices=["affine", "mxfp4", "nvfp4", "mxfp8", "kquant"],
     )
     parser.add_argument(
         "--quant-predicate",
         help=f"Mixed-bit quantization recipe.",
-        choices=QUANT_RECIPES,
+        choices=ALL_RECIPES,
         type=str,
         required=False,
     )
@@ -249,6 +265,18 @@ def configure_parser() -> argparse.ArgumentParser:
         help="Trust remote code when loading tokenizer.",
         action="store_true",
         default=False,
+    )
+    parser.add_argument(
+        "--kquant-type",
+        help="Codec for uniform kquant quantization (e.g., q4_k, q5_k). Used with --q-mode kquant.",
+        type=str,
+        default="",
+    )
+    parser.add_argument(
+        "--imatrix",
+        help="Path to imatrix file (.dat or .gguf) for importance-weighted kquant.",
+        type=str,
+        default=None,
     )
     return parser
 

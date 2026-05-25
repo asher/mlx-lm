@@ -8,6 +8,7 @@ def main():
     subcommands = (
         "benchmark",
         "cache_prompt",
+        "calibrate_imatrix",
         "chat",
         "convert",
         "evaluate",

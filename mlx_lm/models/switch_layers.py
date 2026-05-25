@@ -34,6 +34,7 @@ class QuantizedSwitchLinear(nn.Module):
         group_size: int = 64,
         bits: int = 4,
         mode: str = "affine",
+        kquant_type: str = "",
     ):
         super().__init__()
 
@@ -47,6 +48,7 @@ class QuantizedSwitchLinear(nn.Module):
             group_size=group_size,
             bits=bits,
             mode=mode,
+            kquant_type=kquant_type,
         )
         self.biases = biases[0] if biases else None
 
@@ -56,12 +58,18 @@ class QuantizedSwitchLinear(nn.Module):
         self.group_size = group_size
         self.bits = bits
         self.mode = mode
+        self.kquant_type = kquant_type
 
         # Freeze this model's parameters
         self.freeze()
 
     @property
     def input_dims(self):
+        if self.kquant_type:
+            from ..kquant_layers import CODEC_GEOMETRY
+
+            _, _, bpb, wpb = CODEC_GEOMETRY[self.kquant_type]
+            return self.weight.shape[-1] * wpb // bpb
         return self.scales.shape[2] * self.group_size
 
     @property
@@ -83,6 +91,7 @@ class QuantizedSwitchLinear(nn.Module):
             group_size=self.group_size,
             bits=self.bits,
             mode=self.mode,
+            kquant_type=self.kquant_type,
             sorted_indices=sorted_indices,
         )
         if "bias" in self:
@@ -128,7 +137,13 @@ class SwitchLinear(nn.Module):
             x = x + mx.expand_dims(self["bias"][indices], -2)
         return x
 
-    def to_quantized(self, group_size: int = 64, bits: int = 4, mode: str = "affine"):
+    def to_quantized(
+        self,
+        group_size: int = 64,
+        bits: int = 4,
+        mode: str = "affine",
+        kquant_type: str = "",
+    ):
         num_experts, output_dims, input_dims = self.weight.shape
         ql = QuantizedSwitchLinear(
             input_dims,
@@ -138,9 +153,10 @@ class SwitchLinear(nn.Module):
             group_size,
             bits,
             mode=mode,
+            kquant_type=kquant_type,
         )
         ql.weight, ql.scales, *biases = mx.quantize(
-            self.weight, group_size, bits, mode=mode
+            self.weight, group_size, bits, mode=mode, kquant_type=kquant_type
         )
         ql.biases = biases[0] if biases else None
 

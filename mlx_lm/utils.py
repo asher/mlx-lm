@@ -201,6 +201,12 @@ def get_total_parameters(model):
     def nparams(m):
         if hasattr(m, "bits"):
             n = 0 if not hasattr(m, "bias") else m.bias.size
+            kquant_type = getattr(m, "kquant_type", "")
+            if kquant_type:
+                from .kquant_layers import CODEC_GEOMETRY
+
+                _, _, bpb, wpb = CODEC_GEOMETRY[kquant_type]
+                return n + m.weight.size * wpb // bpb
             return n + m.weight.size * 32 // m.bits
         return sum(v.size for _, v in tree_flatten(m.parameters()))
 
@@ -363,31 +369,43 @@ def load_model(
         )
 
     if (quantization := config.get("quantization", None)) is not None:
-        _quantize(quantization)
+        if quantization.get("mode") == "kquant":
+            from .kquant_layers import install_kquant_modules
+
+            per_tensor = quantization.get("per_tensor", {})
+            install_kquant_modules(model, per_tensor)
+        else:
+            _quantize(quantization)
 
     elif quantization_config := config.get("quantization_config", False):
-        # Handle legacy quantization config
-        quant_method = quantization_config["quant_method"]
-        if quant_method == "bitnet":
-            from .models.bitlinear_layers import bitnet_quantize
+        if quantization_config.get("mode") == "kquant":
+            from .kquant_layers import install_kquant_modules
 
-            model = bitnet_quantize(model, quantization_config)
-        elif quant_method == "mxfp4":
-            quantization = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
-            config["quantization"] = quantization
-            config["quantization_config"] = quantization
-            _quantize(quantization)
-        elif quant_method == "compressed-tensors":
-            quantization = {"group_size": 32, "bits": 4, "mode": "affine"}
-            config["quantization"] = quantization
-            config["quantization_config"] = quantization
-            _quantize(quantization)
-        elif quant_method in ("awq", "gptq"):
-            # Transform AutoAWQ/GPTQ packed weights to MLX format
-            weights, quantization = _transform_awq_weights(weights, quantization_config)
-            config["quantization"] = quantization
-            config["quantization_config"] = quantization
-            _quantize(quantization)
+            per_tensor = quantization_config.get("per_tensor", {})
+            install_kquant_modules(model, per_tensor)
+
+        elif quant_method := quantization_config.get("quant_method", ""):
+            if quant_method == "bitnet":
+                from .models.bitlinear_layers import bitnet_quantize
+
+                model = bitnet_quantize(model, quantization_config)
+            elif quant_method == "mxfp4":
+                quantization = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
+                config["quantization"] = quantization
+                config["quantization_config"] = quantization
+                _quantize(quantization)
+            elif quant_method == "compressed-tensors":
+                quantization = {"group_size": 32, "bits": 4, "mode": "affine"}
+                config["quantization"] = quantization
+                config["quantization_config"] = quantization
+                _quantize(quantization)
+            elif quant_method in ("awq", "gptq"):
+                weights, quantization = _transform_awq_weights(
+                    weights, quantization_config
+                )
+                config["quantization"] = quantization
+                config["quantization_config"] = quantization
+                _quantize(quantization)
 
     if config.get("quantize_activations", False):
 
@@ -777,7 +795,9 @@ def quantize_model(
     group_size: Optional[int],
     bits: Optional[int],
     mode: str = "affine",
+    kquant_type: str = "",
     quant_predicate: Optional[Callable[[str, nn.Module], Union[bool, dict]]] = None,
+    imatrix_path: Optional[str] = None,
 ) -> Tuple[nn.Module, dict]:
     """
     Applies quantization to the model weights.
@@ -788,10 +808,12 @@ def quantize_model(
         group_size (Optional[int]): Group size for quantization.
         bits (Optional[int]): Bits per weight for quantization.
         mode (str): The quantization mode.
+        kquant_type (str): Codec for uniform kquant quantization.
         quant_predicate (Callable): A callable that decides how to quantize
           each layer based on the path. Accepts the layer `path` and the
           `module`. Returns either a bool to signify quantize/no quantize or
           a dict of quantization parameters to pass to `to_quantized`.
+        imatrix_path (Optional[str]): Path to imatrix file for kquant.
 
     Returns:
         Tuple: Tuple containing quantized model and config.
@@ -810,11 +832,26 @@ def quantize_model(
     quantized_config = copy.deepcopy(config)
 
     quant_predicate = quant_predicate or getattr(model, "quant_predicate", None)
-    group_size, bits = defaults_for_mode(mode, group_size, bits)
+
+    if mode == "kquant":
+        if kquant_type:
+            from .kquant_layers import CODEC_GEOMETRY
+
+            codec_gs, codec_bits, _, _ = CODEC_GEOMETRY[kquant_type]
+            group_size = group_size or codec_gs
+            bits = bits or codec_bits
+        else:
+            # Recipe mode — per-layer dicts provide actual values;
+            # these are fallback only
+            group_size = group_size or 256
+            bits = bits or 4
+    else:
+        group_size, bits = defaults_for_mode(mode, group_size, bits)
+
     quant_params = {"group_size": group_size, "bits": bits, "mode": mode}
+    if kquant_type:
+        quant_params["kquant_type"] = kquant_type
     if "quantization" in quantized_config:
-        # If the model is already partially quantized, return params so that
-        # the config is set on a per-layer basis
         fine_grained_config = True
     else:
         fine_grained_config = False
@@ -823,24 +860,64 @@ def quantize_model(
     def wrapped_predicate(path, module):
         if not hasattr(module, "to_quantized"):
             return False
-        if module.weight.shape[-1] % group_size != 0:
-            return False
         bool_or_params = True
         if quant_predicate is not None:
             bool_or_params = quant_predicate(path, module)
+        if bool_or_params is False:
+            return False
+        check_gs = (
+            bool_or_params.get("group_size", group_size)
+            if isinstance(bool_or_params, dict)
+            else group_size
+        )
+        if module.weight.shape[-1] % check_gs != 0:
+            return False
         if isinstance(bool_or_params, dict):
             quantized_config["quantization"][path] = bool_or_params
         elif fine_grained_config and bool_or_params:
             quantized_config["quantization"][path] = quant_params
         return bool_or_params
 
-    nn.quantize(
-        model,
-        group_size,
-        bits,
-        mode=mode,
-        class_predicate=wrapped_predicate,
-    )
+    if mode == "kquant" and imatrix_path is not None:
+        from .imatrix import load_imatrix, map_imatrix_to_hf
+        from .kquant_layers import kquant_encode_with_imatrix
+
+        raw_imatrix = load_imatrix(imatrix_path)
+        quant_paths = [
+            p for p, m in model.named_modules() if hasattr(m, "to_quantized")
+        ]
+        mapped = map_imatrix_to_hf(raw_imatrix, quant_paths)
+        print(f"[INFO] imatrix coverage: {len(mapped)}/{len(quant_paths)} tensors")
+        kquant_encode_with_imatrix(model, wrapped_predicate, mapped, quantized_config)
+    else:
+        nn.quantize(
+            model,
+            group_size,
+            bits,
+            mode=mode,
+            kquant_type=kquant_type,
+            class_predicate=wrapped_predicate,
+        )
+
+    if mode == "kquant":
+        per_tensor = {}
+        quant_dict = quantized_config.get("quantization", {})
+        for k, v in list(quant_dict.items()):
+            if isinstance(v, dict) and v.get("mode") == "kquant":
+                per_tensor[k] = v["kquant_type"]
+        if not per_tensor:
+            # Uniform kquant — walk model for quantized modules
+            effective_codec = kquant_type
+            for path, mod in model.named_modules():
+                kt = getattr(mod, "kquant_type", "")
+                if kt:
+                    per_tensor[path] = kt
+                    effective_codec = effective_codec or kt
+        quantized_config["quantization"] = {
+            "mode": "kquant",
+            "per_tensor": per_tensor,
+        }
+
     # support hf model tree #957
     quantized_config["quantization_config"] = quantized_config["quantization"]
 
@@ -860,6 +937,7 @@ def dequantize_model(model: nn.Module) -> nn.Module:
     Returns:
         nn.Module: The model with dequantized layers.
     """
+    from .kquant_layers import KQuantEmbedding, KQuantSwitchLinear
     from .models.switch_layers import QuantizedSwitchLinear, SwitchLinear
 
     dequantize_layers = []
@@ -868,10 +946,10 @@ def dequantize_model(model: nn.Module) -> nn.Module:
         if isinstance(module, nn.QuantizedLinear):
             cls = nn.Linear
             kwargs = {"bias": bias}
-        elif isinstance(module, nn.QuantizedEmbedding):
+        elif isinstance(module, (nn.QuantizedEmbedding, KQuantEmbedding)):
             kwargs = {}
             cls = nn.Embedding
-        elif isinstance(module, QuantizedSwitchLinear):
+        elif isinstance(module, (QuantizedSwitchLinear, KQuantSwitchLinear)):
             kwargs = {"bias": bias}
             cls = SwitchLinear
         else:
@@ -879,10 +957,11 @@ def dequantize_model(model: nn.Module) -> nn.Module:
         weight = mx.dequantize(
             module.weight,
             module.scales,
-            module.biases,
+            getattr(module, "biases", None),
             module.group_size,
             module.bits,
             module.mode,
+            kquant_type=getattr(module, "kquant_type", ""),
         )
         args = weight.shape[::-1]
         m = cls(*args, **kwargs)
